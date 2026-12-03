@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>建筑模型预览</title>
+<style>
+:root{font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#20312f;background:#e9eeeb}
+*{box-sizing:border-box}body{margin:0;overflow:hidden}
+canvas{width:100vw;height:100dvh;display:block;touch-action:none;outline:none}
+header{position:absolute;top:20px;left:20px;right:20px;display:flex;justify-content:space-between;pointer-events:none;gap:12px}
+h1{margin:0;font-size:20px;letter-spacing:.02em}
+.label,.controls,.bar{background:#fffffff0;border:1px solid #b8c8c3;border-radius:10px;padding:12px 16px}
+.label{max-width:min(440px,58vw)}.label span{color:#495f59}
+button,select{border:1px solid #9db7ae;background:#fff;color:inherit;cursor:pointer;padding:6px 12px;border-radius:6px;font:inherit}
+button:hover,button[aria-pressed=true]{background:#ddebe5}.controls{display:flex;gap:6px;align-items:center;pointer-events:auto}
+.bar{position:absolute;bottom:22px;left:20px;display:flex;align-items:center;gap:13px;flex-wrap:wrap;max-width:calc(100vw - 40px)}
+input{accent-color:#386257}#door-view{max-width:180px}#help{position:absolute;right:24px;bottom:26px;color:#415751}#error{position:absolute;inset:40% 15% auto;background:white;padding:20px}
+@media(max-width:700px){header{flex-wrap:wrap;top:10px;left:10px}.label{max-width:70vw}.bar{bottom:10px;left:10px}.bar input[type=range]{width:75px}#help{display:none}}
+</style>
+<canvas id="view" tabindex="0" aria-label="三维建筑模型"></canvas>
+<header><div class="label"><h1 id="title"></h1><span id="size"></span></div><div class="controls">
+<button id="iso" aria-pressed="true">轴测</button><button id="top" aria-pressed="false">俯视</button><button id="reset">复位</button>
+</div></header>
+<div class="bar"><label id="level-filter" hidden>楼层 <select id="level"><option value="">全部</option></select></label><label><input id="wall" type="checkbox" checked> 墙体</label><label><input id="floor" type="checkbox" checked> 楼板</label><label><input id="glass" type="checkbox" checked> 窗框与玻璃</label><label><input id="door" type="checkbox" checked> 门扇</label><label id="door-view-filter" hidden><select id="door-view" aria-label="定位门扇"><option value="">定位门扇</option></select></label><label><input id="furniture" type="checkbox" checked> 家具</label><label for="cut">墙体剖切</label><input id="cut" type="range" min="5" max="100" value="100" aria-label="墙体剖切高度"></div>
+<div id="help">拖动旋转 · 滚轮缩放</div><p hidden id="error" role="alert"></p>
+<script id="model" type="application/json">__MODEL_DATA__</script>
+<script>
+"use strict";
+const el=id=>document.getElementById(id), data=JSON.parse(el("model").textContent);
+el("title").textContent=data.name;
+const levelSelect=el("level");
+if(data.levels.length>1){
+ el("level-filter").hidden=false;
+ data.levels.forEach((level,i)=>levelSelect.add(new Option(level.name,i)));
+}
+el("size").textContent=data.size.map(x=>x.toFixed(2)).join(" × ")+" m";
+const canvas=el("view"), gl=canvas.getContext("webgl",{antialias:true,alpha:false});
+function fail(message){ const e=el("error");e.hidden=false;e.textContent=message; }
+if(!gl){fail("浏览器需要启用 WebGL 才能浏览模型。");}
+else try{ start(); }catch(e){ fail("三维预览无法加载："+e.message); }
+function start(){
+const vs="attribute vec3 p;attribute vec3 n;uniform vec3 right,up,forward,target;uniform float distance,aspect,span,farClip;varying float light;varying float height;void main(){vec3 v=p-target; gl_Position=vec4(dot(v,right)/span/aspect,dot(v,up)/span,2.0*(dot(v,forward)+distance)/farClip-1.0,1.0);light=.73+.27*max(0.0,dot(n,normalize(vec3(-.45,-.58,.78))));height=p.z;}";
+const fs="precision mediump float;uniform vec4 color;uniform float cutoff;varying float light;varying float height;void main(){if(height>cutoff)discard;gl_FragColor=vec4(color.rgb*light,color.a);}";
+function shader(type,source){ const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s; }
+const prog=gl.createProgram(); gl.attachShader(prog,shader(gl.VERTEX_SHADER,vs));gl.attachShader(prog,shader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);const uniforms=Object.fromEntries(["right","up","forward","target","distance","aspect","span","farClip","color","cutoff"].map(s=>[s,gl.getUniformLocation(prog,s)]));
+const pos=gl.getAttribLocation(prog,"p"), norm=gl.getAttribLocation(prog,"n");
+gl.enableVertexAttribArray(pos); gl.enableVertexAttribArray(norm);
+const geometries=data.parts.map(part=>{
+ const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(part.vertices),gl.STATIC_DRAW);
+ return {buf,count:part.vertices.length/6,color:part.color,kind:part.category,level:part.level};
+});
+gl.clearColor(.94,.96,.95,1);gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+const d=Math.max(...data.size,.05), cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+let az=-.95, pitch=.66, zoom=1, target=data.center;
+const doorView=el("door-view"), doors=data.door_views||[], maxZoom=Math.max(8,d/2);
+if(doors.length){
+ el("door-view-filter").hidden=false;
+ doors.forEach((door,i)=>doorView.add(new Option(door.name,i)));
+}
+function draw(){
+ const px=Math.min(devicePixelRatio,2), w=Math.max(1,Math.floor(canvas.clientWidth*px)),h=Math.max(1,Math.floor(canvas.clientHeight*px));
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+ gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ const ca=Math.cos(az),sa=Math.sin(az),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ const direction=[-cp*ca,-cp*sa,-sp], right=[-sa,ca,0],up=cross(right,direction);
+ gl.uniform3fv(uniforms.right,right);gl.uniform3fv(uniforms.up,up);gl.uniform3fv(uniforms.forward,direction);gl.uniform3fv(uniforms.target,target);
+ gl.uniform1f(uniforms.aspect,w/h);gl.uniform1f(uniforms.distance,2*d);gl.uniform1f(uniforms.farClip,4*d);
+ gl.uniform1f(uniforms.span,.78*d/(zoom*Math.min(1,w/h)));
+ const selected=levelSelect.value, cut=Number(el("cut").value);
+ for(const g of geometries){
+  if(selected!==""&&Number(selected)!==g.level)continue;
+  const level=data.levels[g.level];
+  const cutoff=(level.elevation_mm+level.wall_height_mm*cut/100)/1000+.001;
+  const category=g.kind==="frame"?"glass":["parapet","column","partition"].includes(g.kind)?"wall":(["wall","floor","glass","door"].includes(g.kind)?g.kind:"furniture");
+  if(!el(category).checked)continue;
+  gl.depthMask(g.kind!=="glass");
+  gl.uniform1f(uniforms.cutoff,["wall","glass"].includes(category)?cutoff:1e6);
+  gl.uniform4fv(uniforms.color,g.color);gl.bindBuffer(gl.ARRAY_BUFFER,g.buf);gl.vertexAttribPointer(pos,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(norm,3,gl.FLOAT,false,24,12);gl.drawArrays(gl.TRIANGLES,0,g.count);
+ }
+ gl.depthMask(true);
+}
+let pointer=null;
+canvas.addEventListener("pointerdown",e=>{ pointer=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener("pointermove",e=>{ if(!pointer)return;az-=.009*(e.clientX-pointer[0]);pitch=Math.max(.04,Math.min(Math.PI/2,pitch+.007*(e.clientY-pointer[1])));pointer=[e.clientX,e.clientY];draw(); });
+for(const type of ["pointerup","pointercancel","lostpointercapture"])canvas.addEventListener(type,()=>pointer=null);
+canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.max(.35,Math.min(maxZoom,zoom*Math.exp(-e.deltaY*.001)));draw();},{passive:false});
+canvas.addEventListener("keydown",e=>{if(!["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","+","-"].includes(e.key))return;e.preventDefault();if(e.key==="ArrowLeft")az-=.12;if(e.key==="ArrowRight")az+=.12;if(e.key==="ArrowUp")pitch=Math.min(Math.PI/2,pitch+.12);if(e.key==="ArrowDown")pitch=Math.max(.04,pitch-.12);if(e.key==="+")zoom=Math.min(maxZoom,zoom*1.2);if(e.key==="-")zoom=Math.max(.35,zoom/1.2);draw();});
+const button=(id,on)=>el(id).setAttribute("aria-pressed",String(on));
+function view(top){az=top?-Math.PI/2:-.95;pitch=top?Math.PI/2:.66;button("top",top);button("iso",!top);draw();}
+function leaveDoor(){if(doorView.value!==""){doorView.value="";target=data.center;zoom=1;}}
+el("top").onclick=()=>{leaveDoor();view(true);};
+el("iso").onclick=()=>{leaveDoor();view(false);};
+doorView.addEventListener("change",()=>{
+ if(doorView.value===""){target=data.center;zoom=1;view(false);return;}
+ const door=doors[Number(doorView.value)];
+ target=door.center.map(mm=>mm/1000);
+ const dx=door.b[0]-door.a[0],dy=door.b[1]-door.a[1];
+ zoom=Math.min(maxZoom,d/Math.max(3.8,Math.hypot(dx,dy)*.0024));
+ az=Math.atan2(dy,dx)-Math.PI/2+.48;pitch=.58;
+ levelSelect.value=data.levels.length>1?String(door.level):"";
+ el("door").checked=true;
+ el("cut").value=String(Math.min(65,Math.max(5,Math.round(55000/data.levels[door.level].wall_height_mm))));
+ button("top",false);button("iso",false);draw();
+});
+el("reset").onclick=()=>{ leaveDoor();zoom=1;levelSelect.value="";el("cut").value=100;for(const x of ["wall","floor","glass","door","furniture"])el(x).checked=true;view(false); };
+for(const x of ["wall","floor","glass","door","furniture","cut"])el(x).addEventListener("input",draw);
+levelSelect.addEventListener("change",draw);
+window.addEventListener("resize",draw);draw();
+}
+</script>
+</html>
